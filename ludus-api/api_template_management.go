@@ -324,9 +324,11 @@ func buildVMFromTemplateWithPacker(user *models.User, packerFile string, templat
 	workingDir := filepath.Dir(packerFile)
 	usersPackerDir := fmt.Sprintf("%s/users/%s/packer", ludusInstallPath, user.ProxmoxUsername())
 	usersAnsibleDir := fmt.Sprintf("%s/users/%s/.ansible", ludusInstallPath, user.ProxmoxUsername())
+	canaryPath := fmt.Sprintf("%s/users/%s/.stop-template-build", ludusInstallPath, user.ProxmoxUsername())
 	os.MkdirAll(fmt.Sprintf("%s/users/%s/packer/tmp", ludusInstallPath, user.ProxmoxUsername()), 0755)
 
 	edgeEnvPrefix := ""
+	var edgeStageOpts packerEdgeProxyOptions
 	if ServerConfiguration.EdgeProxyEnabled {
 		edgeClient, err := EnsureActiveEdgeProxyClient(&ServerConfiguration)
 		if err != nil {
@@ -351,9 +353,22 @@ func buildVMFromTemplateWithPacker(user *models.User, packerFile string, templat
 			proxyHost = "127.0.0.1"
 			proxyPort = "1080"
 		}
+		proxyPortNum, convErr := strconv.Atoi(proxyPort)
+		if convErr != nil {
+			proxyPortNum = 1080
+		}
 		edgeNATIP := strings.TrimSpace(ServerConfiguration.EdgeNATIP)
 		if edgeNATIP == "" {
 			edgeNATIP = "192.0.2.254"
+		}
+
+		edgeStageOpts = packerEdgeProxyOptions{
+			Enabled:      true,
+			HTTPBindAddr: "127.0.0.1",
+			HTTPIP:       edgeNATIP,
+			HTTPPort:     packerPort,
+			SSHProxyHost: proxyHost,
+			SSHProxyPort: proxyPortNum,
 		}
 
 		edgeVars := BuildEdgeProxyEnvVars()
@@ -368,6 +383,10 @@ func buildVMFromTemplateWithPacker(user *models.User, packerFile string, templat
 		edgeEnvPrefix = FormatShellEnvExports(edgeVars)
 	}
 
+	// Note: PACKER_LOG=1 without PACKER_LOG_PATH directs Packer's structured
+	// logs to stderr, which StartCommandInShellAndWait appends cleanly to
+	// packerLogFile via O_APPEND (avoiding Packer 1.9's os.Create truncation
+	// and offset clobbering across fallback retries).
 	tmplStr := `{{.EdgeEnvPrefix}}` +
 		`PACKER_PLUGIN_PATH={{.LudusInstallPath}}/resources/packer/plugins ` +
 		`PROXMOX_USERNAME='{{ .ProxmoxTokenID }}' ` +
@@ -379,7 +398,6 @@ func buildVMFromTemplateWithPacker(user *models.User, packerFile string, templat
 		`PKR_VAR_proxmox_password="" ` +
 		`PKR_VAR_proxmox_username="" ` +
 		`CHECKPOINT_DISABLE=1 PACKER_LOG={{.PackerVerbose}} ` +
-		`PACKER_LOG_PATH='{{.PackerLogFile}}' ` +
 		`TMPDIR='{{.UsersPackerDir}}/tmp' ` +
 		` packer build -on-error=cleanup ` +
 		`-var 'proxmox_url={{.ProxmoxURL}}/api2/json' ` +
@@ -391,78 +409,168 @@ func buildVMFromTemplateWithPacker(user *models.User, packerFile string, templat
 		`-var 'iso_storage_pool={{.ProxmoxISOStoragePool}}' ` +
 		`-var 'ansible_home={{.UsersAnsibleDir}}' ` +
 		`-var 'ludus_nat_interface={{.LudusNATInterface}}' ` +
-		`{{.PackerFile}}`
+		`'{{.PackerFile}}'`
 
 	packerVerbose := "1"
-
-	data := struct {
-		EdgeEnvPrefix          string
-		LudusInstallPath       string
-		ProxmoxTokenID         string
-		ProxmoxToken           string
-		UsersPackerDir         string
-		PackerVerbose          string
-		PackerLogFile          string
-		ProxmoxURL             string
-		ProxmoxHost            string
-		ProxmoxSkipTLSVerify   string
-		ProxmoxVMStoragePool   string
-		ProxmoxVMStorageFormat string
-		ProxmoxISOStoragePool  string
-		UsersAnsibleDir        string
-		AnsibleRolesPath       string
-		AnsibleCollectionsPath string
-		PackerFile             string
-		LudusNATInterface      string
-	}{
-		edgeEnvPrefix,
-		ludusInstallPath,
-		proxmoxTokenID,
-		proxmoxToken,
-		usersPackerDir,
-		packerVerbose,
-		packerLogFile,
-		ServerConfiguration.ProxmoxURL,
-		ServerConfiguration.ProxmoxNode,
-		strconv.FormatBool(ServerConfiguration.ProxmoxInvalidCert),
-		ServerConfiguration.ProxmoxVMStoragePool,
-		ServerConfiguration.ProxmoxVMStorageFormat,
-		ServerConfiguration.ProxmoxISOStoragePool,
-		usersAnsibleDir,
-		ansibleRolesSearchPath(user.ProxmoxUsername()),
-		ansibleCollectionsSearchPath(user.ProxmoxUsername()),
-		packerFile,
-		ServerConfiguration.LudusNATInterface,
-	}
-
 	tmpl, err := template.New("command").Parse(tmplStr)
 	if err != nil {
 		logger.Error(fmt.Sprintf("Failed to parse template: %v\n", err))
 		return fmt.Errorf("failed to parse template: %v", err)
 	}
 
-	// Create a buffer to hold the rendered output
-	var renderedOutput bytes.Buffer
-
-	err = tmpl.Execute(&renderedOutput, data)
-	if err != nil {
-		logger.Error(fmt.Sprintf("Failed to execute template: %v\n", err))
-		return fmt.Errorf("failed to execute template: %v", err)
+	appendPackerLogBanner := func(msg string) {
+		if packerLogFile == "" {
+			return
+		}
+		f, openErr := os.OpenFile(packerLogFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+		if openErr != nil {
+			return
+		}
+		defer f.Close()
+		_, _ = f.WriteString(msg)
 	}
 
-	// Get the contents of the buffer as a string
-	renderedOutputString := renderedOutput.String()
+	runPackerAttempt := func(targetPackerFile string) (*commandmanager.CommandInfo, error) {
+		data := struct {
+			EdgeEnvPrefix          string
+			LudusInstallPath       string
+			ProxmoxTokenID         string
+			ProxmoxToken           string
+			UsersPackerDir         string
+			PackerVerbose          string
+			ProxmoxURL             string
+			ProxmoxHost            string
+			ProxmoxSkipTLSVerify   string
+			ProxmoxVMStoragePool   string
+			ProxmoxVMStorageFormat string
+			ProxmoxISOStoragePool  string
+			UsersAnsibleDir        string
+			AnsibleRolesPath       string
+			AnsibleCollectionsPath string
+			PackerFile             string
+			LudusNATInterface      string
+		}{
+			edgeEnvPrefix,
+			ludusInstallPath,
+			proxmoxTokenID,
+			proxmoxToken,
+			usersPackerDir,
+			packerVerbose,
+			ServerConfiguration.ProxmoxURL,
+			ServerConfiguration.ProxmoxNode,
+			strconv.FormatBool(ServerConfiguration.ProxmoxInvalidCert),
+			ServerConfiguration.ProxmoxVMStoragePool,
+			ServerConfiguration.ProxmoxVMStorageFormat,
+			ServerConfiguration.ProxmoxISOStoragePool,
+			usersAnsibleDir,
+			ansibleRolesSearchPath(user.ProxmoxUsername()),
+			ansibleCollectionsSearchPath(user.ProxmoxUsername()),
+			targetPackerFile,
+			ServerConfiguration.LudusNATInterface,
+		}
 
-	// Run the command and log to a file
-	commandManager := commandmanager.GetInstance()
-	packerBuildCommandID := uuid.New().String()
-	packerBuildCommandMetadata := map[string]string{
-		"command_type":     "packer_build",
-		"template_name":    templateName,
-		"template_file":    packerFile,
-		"proxmox_username": user.ProxmoxUsername(),
+		var renderedOutput bytes.Buffer
+		if execErr := tmpl.Execute(&renderedOutput, data); execErr != nil {
+			logger.Error(fmt.Sprintf("Failed to execute template: %v\n", execErr))
+			return nil, fmt.Errorf("failed to execute template: %v", execErr)
+		}
+
+		commandManager := commandmanager.GetInstance()
+		packerBuildCommandID := uuid.New().String()
+		packerBuildCommandMetadata := map[string]string{
+			"command_type":     "packer_build",
+			"template_name":    templateName,
+			"template_file":    packerFile,
+			"proxmox_username": user.ProxmoxUsername(),
+		}
+		return commandManager.StartCommandInShellAndWait(
+			packerBuildCommandID,
+			renderedOutput.String(),
+			packerLogFile,
+			workingDir,
+			packerBuildCommandMetadata,
+		)
 	}
-	_, packerCommandError := commandManager.StartCommandInShellAndWait(packerBuildCommandID, renderedOutputString, packerLogFile, workingDir, packerBuildCommandMetadata)
+
+	disablePVEUpFront, disableReason := shouldDisablePVEISODownloadUpFront(&ServerConfiguration)
+	stagedFile, cleanupStage, hasPVEDownload, stageErr := stagePackerTemplateFile(packerFile, packerStageOptions{
+		DisablePVEDownload: disablePVEUpFront,
+		EdgeProxy:          edgeStageOpts,
+	})
+	if stageErr != nil {
+		logger.Warn(fmt.Sprintf("Unable to stage packer template %s (%v); running original file", packerFile, stageErr))
+		stagedFile = packerFile
+		cleanupStage = func() {}
+	}
+	defer cleanupStage()
+
+	if disablePVEUpFront && hasPVEDownload {
+		appendPackerLogBanner(fmt.Sprintf(
+			"[Ludus] Downloading ISO on the Ludus control plane and uploading via Proxmox API (%s).\n",
+			disableReason,
+		))
+	}
+
+	attemptStart := time.Now()
+	cmdInfo, packerCommandError := runPackerAttempt(stagedFile)
+	if packerCommandError != nil && !disablePVEUpFront && hasPVEDownload {
+		canaryTouched := modifiedTimeLessThan(canaryPath, 10)
+		if !canaryTouched {
+			if st, statErr := os.Stat(canaryPath); statErr == nil && !st.ModTime().Before(attemptStart) {
+				canaryTouched = true
+			}
+		}
+		wasAborted := canaryTouched ||
+			(cmdInfo != nil && cmdInfo.Status == commandmanager.StatusKilled) ||
+			strings.Contains(strings.ToLower(packerCommandError.Error()), "killed")
+		if !wasAborted {
+			var combinedOut strings.Builder
+			if cmdInfo != nil {
+				combinedOut.WriteString(cmdInfo.Stdout)
+				combinedOut.WriteByte('\n')
+				combinedOut.WriteString(cmdInfo.Stderr)
+			}
+			if packerLogFile != "" {
+				if logBytes, readErr := os.ReadFile(packerLogFile); readErr == nil {
+					combinedOut.WriteByte('\n')
+					combinedOut.Write(logBytes)
+				}
+			}
+			attemptOutput := combinedOut.String()
+			if isPVEISODownloadFailure(attemptOutput) {
+				if isPVENetworkUnreachableFailure(attemptOutput) {
+					markPVEDirectISODownloadUnavailable(ServerConfiguration.ProxmoxURL, ServerConfiguration.ProxmoxNode)
+				}
+				logger.Info(fmt.Sprintf(
+					"Proxmox direct ISO download failed for template %s on node %s; retrying with local download + Proxmox API upload",
+					templateName, ServerConfiguration.ProxmoxNode,
+				))
+				appendPackerLogBanner(fmt.Sprintf(
+					"\n================================================================================\n"+
+						"[Ludus] Proxmox node %s could not download the ISO directly.\n"+
+						"[Ludus] Falling back to downloading the ISO on the Ludus control plane and\n"+
+						"[Ludus] uploading it to Proxmox storage '%s' via the Proxmox API...\n"+
+						"================================================================================\n\n",
+					ServerConfiguration.ProxmoxNode,
+					ServerConfiguration.ProxmoxISOStoragePool,
+				))
+
+				fallbackFile, cleanupFallback, _, fallbackStageErr := stagePackerTemplateFile(packerFile, packerStageOptions{
+					DisablePVEDownload: true,
+					EdgeProxy:          edgeStageOpts,
+				})
+				if fallbackStageErr != nil {
+					logger.Error(fmt.Sprintf("Failed to stage fallback packer template for %s: %v", templateName, fallbackStageErr))
+				} else {
+					defer cleanupFallback()
+					_, packerCommandError = runPackerAttempt(fallbackFile)
+					if packerCommandError == nil {
+						markPVEDirectISODownloadUnavailable(ServerConfiguration.ProxmoxURL, ServerConfiguration.ProxmoxNode)
+					}
+				}
+			}
+		}
+	}
 
 	// Write 'Build complete' to the per-template packer log so the user knows this build has finished.
 	if packerCommandError == nil {

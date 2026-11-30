@@ -100,8 +100,9 @@ type Configuration struct {
 	EdgeLocalSOCKSPort     int      `mapstructure:"edge_local_socks_port" yaml:"edge_local_socks_port,omitempty"`
 	EdgeNATIP              string   `mapstructure:"edge_nat_ip" yaml:"edge_nat_ip,omitempty"`
 	EdgeNATMAC             string   `mapstructure:"edge_nat_mac" yaml:"edge_nat_mac,omitempty"`
-	PackerHTTPPortMin      int      `mapstructure:"packer_http_port_min" yaml:"packer_http_port_min,omitempty"`
-	PackerHTTPPortMax      int      `mapstructure:"packer_http_port_max" yaml:"packer_http_port_max,omitempty"`
+	PackerHTTPPortMin         int    `mapstructure:"packer_http_port_min" yaml:"packer_http_port_min,omitempty"`
+	PackerHTTPPortMax         int    `mapstructure:"packer_http_port_max" yaml:"packer_http_port_max,omitempty"`
+	PackerISODownloadPVE      *bool  `mapstructure:"packer_iso_download_pve" yaml:"packer_iso_download_pve,omitempty"`
 	// Pre-baked WireGuard client slot pool file (250 slots derived on ludus-edge)
 	WireguardPoolFile string `mapstructure:"wireguard_pool_file" yaml:"wireguard_pool_file,omitempty"`
 	// Declarative OIDC provider settings (e.g. Sophon Keycloak)

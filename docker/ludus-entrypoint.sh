@@ -176,6 +176,8 @@ cfg = {
 
 if os.environ.get("LUDUS_CLUSTER_MODE", "").strip() != "":
     cfg["cluster_mode"] = env_bool("LUDUS_CLUSTER_MODE", True)
+if os.environ.get("LUDUS_PACKER_ISO_DOWNLOAD_PVE", "").strip() != "":
+    cfg["packer_iso_download_pve"] = env_bool("LUDUS_PACKER_ISO_DOWNLOAD_PVE", True)
 if reserved_ranges:
     cfg["reserved_range_numbers"] = reserved_ranges
 if allowed_groups:

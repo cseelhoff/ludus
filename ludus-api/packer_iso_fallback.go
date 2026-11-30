@@ -1,0 +1,392 @@
+package ludusapi
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclwrite"
+	"github.com/zclconf/go-cty/cty"
+)
+
+// packerEdgeProxyOptions holds ludus-edge HTTP preseed and SSH SOCKS5 settings
+// injected into external Packer templates that do not declare Ludus's
+// EdgeProxyEnabled variables on their `source "proxmox-iso"` block.
+type packerEdgeProxyOptions struct {
+	Enabled      bool
+	HTTPBindAddr string
+	HTTPIP       string
+	HTTPPort     uint16
+	SSHProxyHost string
+	SSHProxyPort int
+}
+
+// packerStageOptions controls build-time transformations applied to a staged
+// copy of a `.pkr.hcl` or `.pkr.json` file without mutating the source template.
+type packerStageOptions struct {
+	DisablePVEDownload bool
+	EdgeProxy          packerEdgeProxyOptions
+}
+
+type packerStageResult struct {
+	Content        []byte
+	Changed        bool
+	HasPVEDownload bool
+}
+
+var (
+	pveISODownloadCacheMu               sync.RWMutex
+	pveDirectISODownloadUnavailableNode = make(map[string]struct{})
+)
+
+func pveNodeCacheKey(proxmoxURL, proxmoxNode string) string {
+	return strings.TrimRight(strings.TrimSpace(proxmoxURL), "/") + "|" + strings.TrimSpace(proxmoxNode)
+}
+
+func markPVEDirectISODownloadUnavailable(proxmoxURL, proxmoxNode string) {
+	key := pveNodeCacheKey(proxmoxURL, proxmoxNode)
+	if key == "|" {
+		return
+	}
+	pveISODownloadCacheMu.Lock()
+	pveDirectISODownloadUnavailableNode[key] = struct{}{}
+	pveISODownloadCacheMu.Unlock()
+}
+
+func isPVEDirectISODownloadUnavailable(proxmoxURL, proxmoxNode string) bool {
+	key := pveNodeCacheKey(proxmoxURL, proxmoxNode)
+	if key == "|" {
+		return false
+	}
+	pveISODownloadCacheMu.RLock()
+	_, exists := pveDirectISODownloadUnavailableNode[key]
+	pveISODownloadCacheMu.RUnlock()
+	return exists
+}
+
+func resetPVEDirectISODownloadCache() {
+	pveISODownloadCacheMu.Lock()
+	clear(pveDirectISODownloadUnavailableNode)
+	pveISODownloadCacheMu.Unlock()
+}
+
+// shouldDisablePVEISODownloadUpFront returns true when Ludus already knows
+// `iso_download_pve` should be disabled before running Packer (either from
+// explicit config/env or from an earlier failed direct download on this PVE node).
+func shouldDisablePVEISODownloadUpFront(cfg *Configuration) (bool, string) {
+	if rawEnv := strings.TrimSpace(os.Getenv("LUDUS_PACKER_ISO_DOWNLOAD_PVE")); rawEnv != "" {
+		if parsed, err := strconv.ParseBool(rawEnv); err == nil && !parsed {
+			return true, "LUDUS_PACKER_ISO_DOWNLOAD_PVE=false"
+		}
+	}
+	if cfg != nil && cfg.PackerISODownloadPVE != nil && !*cfg.PackerISODownloadPVE {
+		return true, "packer_iso_download_pve=false in config"
+	}
+	if cfg != nil && isPVEDirectISODownloadUnavailable(cfg.ProxmoxURL, cfg.ProxmoxNode) {
+		return true, fmt.Sprintf("Proxmox node %s previously failed direct internet ISO download", cfg.ProxmoxNode)
+	}
+	return false, ""
+}
+
+// isPVEISODownloadFailure reports whether Packer output shows a failure in
+// packer-plugin-proxmox's `stepDownloadISOOnPVE` (`POST .../download-url`).
+func isPVEISODownloadFailure(logOutput string) bool {
+	lower := strings.ToLower(logOutput)
+	if strings.Contains(lower, "failed to download iso with all the provided urls") {
+		return true
+	}
+	if strings.Contains(lower, "failed to download iso from ") {
+		return true
+	}
+	if strings.Contains(lower, "/download-url") &&
+		(strings.Contains(lower, "failed") || strings.Contains(lower, "error")) {
+		return true
+	}
+	return false
+}
+
+// isPVENetworkUnreachableFailure reports whether the PVE download failure came
+// from Proxmox lacking outbound network/DNS reachability rather than an HTTP
+// 404 on a single bad ISO URL.
+func isPVENetworkUnreachableFailure(logOutput string) bool {
+	lower := strings.ToLower(logOutput)
+	markers := []string{
+		"network is unreachable",
+		"no route to host",
+		"connection timed out",
+		"temporary failure in name resolution",
+		"could not resolve host",
+		"name or service not known",
+		"connection refused",
+	}
+	for _, marker := range markers {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// stagePackerTemplateFile prepares a temporary staged `.pkr.hcl` or `.pkr.json`
+// outside `/opt/ludus/{packer,users}` when build-time rewrites are needed so
+// recursive `findFiles(..., "pkr.hcl", "pkr.json")` discovery never sees the
+// staged file and the original template on disk is never modified.
+func stagePackerTemplateFile(packerFile string, opts packerStageOptions) (string, func(), bool, error) {
+	noopCleanup := func() {}
+
+	src, err := os.ReadFile(packerFile)
+	if err != nil {
+		return "", noopCleanup, false, fmt.Errorf("reading packer template %s: %w", packerFile, err)
+	}
+
+	res, err := preparePackerTemplateBytes(src, packerFile, opts)
+	if err != nil {
+		return "", noopCleanup, false, err
+	}
+	if !res.Changed {
+		return packerFile, noopCleanup, res.HasPVEDownload, nil
+	}
+
+	stageDir, err := os.MkdirTemp("", "ludus-packer-stage-*")
+	if err != nil {
+		return "", noopCleanup, res.HasPVEDownload, fmt.Errorf("creating staged packer dir: %w", err)
+	}
+	cleanup := func() {
+		_ = os.RemoveAll(stageDir)
+	}
+
+	stagedPath := filepath.Join(stageDir, filepath.Base(packerFile))
+	if err := os.WriteFile(stagedPath, res.Content, 0600); err != nil {
+		cleanup()
+		return "", noopCleanup, res.HasPVEDownload, fmt.Errorf("writing staged packer template: %w", err)
+	}
+
+	return stagedPath, cleanup, res.HasPVEDownload, nil
+}
+
+func preparePackerTemplateBytes(src []byte, filename string, opts packerStageOptions) (packerStageResult, error) {
+	if strings.HasSuffix(strings.ToLower(filename), ".json") {
+		return preparePackerJSONBytes(src, opts)
+	}
+	return preparePackerHCLBytes(src, filename, opts)
+}
+
+func hclAttrRawText(attr *hclwrite.Attribute) string {
+	if attr == nil {
+		return ""
+	}
+	return strings.TrimSpace(string(attr.Expr().BuildTokens(nil).Bytes()))
+}
+
+func hclAttrEnablesPVEDownload(attr *hclwrite.Attribute) bool {
+	if attr == nil {
+		return false
+	}
+	raw := strings.Trim(hclAttrRawText(attr), `"`)
+	return !strings.EqualFold(raw, "false")
+}
+
+func preparePackerHCLBytes(src []byte, filename string, opts packerStageOptions) (packerStageResult, error) {
+	var res packerStageResult
+
+	file, diags := hclwrite.ParseConfig(src, filepath.Base(filename), hcl.Pos{Line: 1, Column: 1})
+	if diags.HasErrors() {
+		return res, fmt.Errorf("parsing HCL template %s: %s", filename, diags.Error())
+	}
+
+	rootBody := file.Body()
+	for _, block := range rootBody.Blocks() {
+		if block.Type() != "source" {
+			continue
+		}
+		labels := block.Labels()
+		if len(labels) == 0 || (labels[0] != "proxmox-iso" && labels[0] != "proxmox") {
+			continue
+		}
+
+		sourceBody := block.Body()
+		if attr := sourceBody.GetAttribute("iso_download_pve"); hclAttrEnablesPVEDownload(attr) {
+			res.HasPVEDownload = true
+			if opts.DisablePVEDownload {
+				sourceBody.SetAttributeValue("iso_download_pve", cty.False)
+				res.Changed = true
+			}
+		}
+
+		for _, nested := range sourceBody.Blocks() {
+			switch nested.Type() {
+			case "boot_iso", "additional_iso_files":
+				nestedBody := nested.Body()
+				if attr := nestedBody.GetAttribute("iso_download_pve"); hclAttrEnablesPVEDownload(attr) {
+					res.HasPVEDownload = true
+					if opts.DisablePVEDownload {
+						nestedBody.SetAttributeValue("iso_download_pve", cty.False)
+						res.Changed = true
+					}
+				}
+			}
+		}
+
+		if opts.EdgeProxy.Enabled {
+			hasHTTP := sourceBody.GetAttribute("http_directory") != nil || sourceBody.GetAttribute("http_content") != nil
+			if hasHTTP && sourceBody.GetAttribute("http_bind_address") == nil && opts.EdgeProxy.HTTPBindAddr != "" {
+				// Packer's HTTPConfig forbids setting both http_interface and http_bind_address.
+				sourceBody.RemoveAttribute("http_interface")
+				sourceBody.SetAttributeValue("http_bind_address", cty.StringVal(opts.EdgeProxy.HTTPBindAddr))
+				if opts.EdgeProxy.HTTPIP != "" && sourceBody.GetAttribute("http_ip") == nil {
+					sourceBody.SetAttributeValue("http_ip", cty.StringVal(opts.EdgeProxy.HTTPIP))
+				}
+				if opts.EdgeProxy.HTTPPort > 0 {
+					portVal := cty.NumberIntVal(int64(opts.EdgeProxy.HTTPPort))
+					sourceBody.SetAttributeValue("http_port_min", portVal)
+					sourceBody.SetAttributeValue("http_port_max", portVal)
+				}
+				res.Changed = true
+			}
+
+			commRaw := strings.Trim(hclAttrRawText(sourceBody.GetAttribute("communicator")), `"`)
+			isNonSSH := strings.EqualFold(commRaw, "winrm") || strings.EqualFold(commRaw, "none")
+			if !isNonSSH && sourceBody.GetAttribute("ssh_proxy_host") == nil && opts.EdgeProxy.SSHProxyHost != "" {
+				sourceBody.SetAttributeValue("ssh_proxy_host", cty.StringVal(opts.EdgeProxy.SSHProxyHost))
+				if opts.EdgeProxy.SSHProxyPort > 0 {
+					sourceBody.SetAttributeValue("ssh_proxy_port", cty.NumberIntVal(int64(opts.EdgeProxy.SSHProxyPort)))
+				}
+				res.Changed = true
+			}
+		}
+	}
+
+	if !res.Changed {
+		res.Content = src
+		return res, nil
+	}
+
+	out := file.Bytes()
+	// Because the staged file lives outside the template directory while Packer
+	// runs with cmd.Dir set to the original template directory, path.cwd resolves
+	// to the original template directory whereas path.root would resolve to /tmp.
+	if bytes.Contains(out, []byte("path.root")) {
+		out = bytes.ReplaceAll(out, []byte("path.root"), []byte("path.cwd"))
+	}
+	res.Content = out
+	return res, nil
+}
+
+func jsonValueEnablesPVEDownload(v any) bool {
+	switch typed := v.(type) {
+	case bool:
+		return typed
+	case string:
+		trimmed := strings.TrimSpace(typed)
+		return trimmed != "" && !strings.EqualFold(trimmed, "false")
+	default:
+		return false
+	}
+}
+
+func preparePackerJSONBytes(src []byte, opts packerStageOptions) (packerStageResult, error) {
+	var res packerStageResult
+
+	var doc map[string]any
+	if err := json.Unmarshal(src, &doc); err != nil {
+		return res, fmt.Errorf("parsing JSON packer template: %w", err)
+	}
+
+	buildersRaw, ok := doc["builders"].([]any)
+	if !ok {
+		res.Content = src
+		return res, nil
+	}
+
+	for _, item := range buildersRaw {
+		builder, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		builderType, _ := builder["type"].(string)
+		if builderType != "proxmox" && builderType != "proxmox-iso" {
+			continue
+		}
+
+		if jsonValueEnablesPVEDownload(builder["iso_download_pve"]) {
+			res.HasPVEDownload = true
+			if opts.DisablePVEDownload {
+				builder["iso_download_pve"] = false
+				res.Changed = true
+			}
+		}
+
+		if bootISO, ok := builder["boot_iso"].(map[string]any); ok {
+			if jsonValueEnablesPVEDownload(bootISO["iso_download_pve"]) {
+				res.HasPVEDownload = true
+				if opts.DisablePVEDownload {
+					bootISO["iso_download_pve"] = false
+					res.Changed = true
+				}
+			}
+		}
+
+		if addISOs, ok := builder["additional_iso_files"].([]any); ok {
+			for _, addItem := range addISOs {
+				addMap, ok := addItem.(map[string]any)
+				if !ok {
+					continue
+				}
+				if jsonValueEnablesPVEDownload(addMap["iso_download_pve"]) {
+					res.HasPVEDownload = true
+					if opts.DisablePVEDownload {
+						addMap["iso_download_pve"] = false
+						res.Changed = true
+					}
+				}
+			}
+		}
+
+		if opts.EdgeProxy.Enabled {
+			_, hasHTTPDir := builder["http_directory"]
+			_, hasHTTPContent := builder["http_content"]
+			_, hasBindAddr := builder["http_bind_address"]
+			if (hasHTTPDir || hasHTTPContent) && !hasBindAddr && opts.EdgeProxy.HTTPBindAddr != "" {
+				delete(builder, "http_interface")
+				builder["http_bind_address"] = opts.EdgeProxy.HTTPBindAddr
+				if _, hasHTTPIP := builder["http_ip"]; !hasHTTPIP && opts.EdgeProxy.HTTPIP != "" {
+					builder["http_ip"] = opts.EdgeProxy.HTTPIP
+				}
+				if opts.EdgeProxy.HTTPPort > 0 {
+					builder["http_port_min"] = int(opts.EdgeProxy.HTTPPort)
+					builder["http_port_max"] = int(opts.EdgeProxy.HTTPPort)
+				}
+				res.Changed = true
+			}
+
+			commStr, _ := builder["communicator"].(string)
+			isNonSSH := strings.EqualFold(commStr, "winrm") || strings.EqualFold(commStr, "none")
+			_, hasSSHProxy := builder["ssh_proxy_host"]
+			if !isNonSSH && !hasSSHProxy && opts.EdgeProxy.SSHProxyHost != "" {
+				builder["ssh_proxy_host"] = opts.EdgeProxy.SSHProxyHost
+				if opts.EdgeProxy.SSHProxyPort > 0 {
+					builder["ssh_proxy_port"] = opts.EdgeProxy.SSHProxyPort
+				}
+				res.Changed = true
+			}
+		}
+	}
+
+	if !res.Changed {
+		res.Content = src
+		return res, nil
+	}
+
+	encoded, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return res, fmt.Errorf("marshaling staged JSON packer template: %w", err)
+	}
+	res.Content = append(encoded, '\n')
+	return res, nil
+}
