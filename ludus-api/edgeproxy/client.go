@@ -386,6 +386,7 @@ func (c *Client) handleSOCKS5(conn net.Conn, br *bufio.Reader) {
 	port := binary.BigEndian.Uint16(portBuf[:])
 	target := net.JoinHostPort(host, strconv.Itoa(int(port)))
 
+	_ = conn.SetDeadline(time.Now().Add(c.cfg.DialTimeout + 5*time.Second))
 	ctx, cancel := context.WithTimeout(context.Background(), c.cfg.DialTimeout)
 	upstream, err := c.DialRangeOrDirect(ctx, target)
 	cancel()
@@ -416,6 +417,9 @@ func (c *Client) handleHTTPProxy(conn net.Conn, br *bufio.Reader) {
 		if _, _, splitErr := net.SplitHostPort(target); splitErr != nil {
 			target = net.JoinHostPort(target, "443")
 		}
+		// Extend the client socket deadline past DialTimeout so a slow/failing upstream dial
+		// always delivers a clean HTTP 502 error body instead of hitting conn deadline (unexpected EOF).
+		_ = conn.SetDeadline(time.Now().Add(c.cfg.DialTimeout + 5*time.Second))
 		ctx, cancel := context.WithTimeout(context.Background(), c.cfg.DialTimeout)
 		upstream, err := c.DialRangeOrDirect(ctx, target)
 		cancel()

@@ -93,6 +93,11 @@ variable "vm_name" {
 }
 
 source "proxmox-iso" "debian11" {
+  boot_command = [
+    "<down><tab><wait>",
+    "preseed/url=http://{{ .HTTPIP }}:{{ .HTTPPort }}/debian-11-preseed.cfg ",
+    "<enter><wait>",
+  ]
   http_directory = "${path.root}/http"
   http_interface = "${var.ludus_nat_interface}"
   http_port_min  = 8000
@@ -130,13 +135,13 @@ source "proxmox-iso" "debian11" {
 	}
 
 	got := string(res.Content)
-	if strings.Contains(got, "http_interface") {
-		t.Errorf("expected http_interface to be removed when injecting http_bind_address, got:\n%s", got)
+	if strings.Contains(got, "http_interface") || strings.Contains(got, "http_ip") {
+		t.Errorf("expected http_interface and unsupported http_ip to be absent, got:\n%s", got)
 	}
 	for _, wantSubstr := range []string{
 		`iso_download_pve = false`,
+		`preseed/url=http://192.0.2.254:{{ .HTTPPort }}/debian-11-preseed.cfg`,
 		`http_bind_address = "127.0.0.1"`,
-		`http_ip           = "192.0.2.254"`,
 		`http_port_min  = 8352`,
 		`http_port_max  = 8352`,
 		`ssh_proxy_host    = "127.0.0.1"`,
@@ -183,8 +188,12 @@ func TestPreparePackerJSON_FallbackAndEdgeProxy(t *testing.T) {
   "builders": [
     {
       "type": "proxmox-iso",
+      "boot_command": [
+        "preseed/url=http://{{ .HTTPIP }}:{{ .HTTPPort }}/preseed.cfg "
+      ],
       "http_directory": "http",
       "http_interface": "vmbr1000",
+      "http_ip": "legacy",
       "iso_download_pve": true,
       "boot_iso": {
         "iso_url": "https://example.com/os.iso",
@@ -217,8 +226,11 @@ func TestPreparePackerJSON_FallbackAndEdgeProxy(t *testing.T) {
 		t.Fatalf("expected Changed=true and HasPVEDownload=true")
 	}
 	got := string(res.Content)
-	if strings.Contains(got, `"http_interface"`) {
-		t.Errorf("expected http_interface removed in JSON:\n%s", got)
+	if strings.Contains(got, `"http_interface"`) || strings.Contains(got, `"http_ip"`) {
+		t.Errorf("expected http_interface and http_ip removed in JSON:\n%s", got)
+	}
+	if !strings.Contains(got, `http://192.0.2.254:{{ .HTTPPort }}/preseed.cfg`) {
+		t.Errorf("expected boot_command HTTPIP rewritten in JSON:\n%s", got)
 	}
 	if strings.Contains(got, `"iso_download_pve": true`) || strings.Contains(got, `"iso_download_pve": "true"`) {
 		t.Errorf("expected all iso_download_pve fields set to false:\n%s", got)

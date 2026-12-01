@@ -96,12 +96,13 @@ variable "ssh_proxy_port" {
 
 locals {
   template_description = "Debian 12 template built ${legacy_isotime("2006-01-02 03:04:05")} username:password => debian:debian"
+  http_ip_resolved     = var.http_ip != "" ? var.http_ip : "{{ .HTTPIP }}"
 }
 
 source "proxmox-iso" "debian12" {
   boot_command = [
     "<down><tab>", # non-graphical install
-    "<wait>preseed/url=http://{{ .HTTPIP }}:{{ .HTTPPort }}/debian-12-preseed.cfg ",
+    "<wait>preseed/url=http://${local.http_ip_resolved}:{{ .HTTPPort }}/debian-12-preseed.cfg ",
     "<wait>language=en locale=en_US.UTF-8 ",
     "<wait>country=US keymap=us ",
     "<wait>hostname=debian12 domain=local ",
@@ -112,7 +113,6 @@ source "proxmox-iso" "debian12" {
   http_directory    = "./http"
   http_interface    = var.http_bind_address != "" ? null : var.ludus_nat_interface
   http_bind_address = var.http_bind_address != "" ? var.http_bind_address : null
-  http_ip           = var.http_ip != "" ? var.http_ip : null
   http_port_min     = var.http_port > 0 ? var.http_port : 8000
   http_port_max     = var.http_port > 0 ? var.http_port : 9000
   ssh_proxy_host    = var.ssh_proxy_host != "" ? var.ssh_proxy_host : null

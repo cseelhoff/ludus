@@ -6,14 +6,18 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/zclconf/go-cty/cty"
 )
+
+var packerBootCmdHTTPIPPattern = regexp.MustCompile(`\{\{\s*\.HTTPIP\s*\}\}`)
 
 // packerEdgeProxyOptions holds ludus-edge HTTP preseed and SSH SOCKS5 settings
 // injected into external Packer templates that do not declare Ludus's
@@ -167,6 +171,19 @@ func stagePackerTemplateFile(packerFile string, opts packerStageOptions) (string
 		return "", noopCleanup, res.HasPVEDownload, fmt.Errorf("writing staged packer template: %w", err)
 	}
 
+	// Symlink sibling files/directories (e.g. http/, ansible/, scripts/, iso/) so templates
+	// referencing ${path.root}/... resolve identically to the original template directory.
+	origDir := filepath.Dir(packerFile)
+	if entries, readErr := os.ReadDir(origDir); readErr == nil {
+		baseName := filepath.Base(packerFile)
+		for _, entry := range entries {
+			if entry.Name() == baseName {
+				continue
+			}
+			_ = os.Symlink(filepath.Join(origDir, entry.Name()), filepath.Join(stageDir, entry.Name()))
+		}
+	}
+
 	return stagedPath, cleanup, res.HasPVEDownload, nil
 }
 
@@ -233,21 +250,46 @@ func preparePackerHCLBytes(src []byte, filename string, opts packerStageOptions)
 			}
 		}
 
+		// packer-plugin-proxmox embeds Packer's HTTPConfig without QEMU's `http_ip`
+		// field; strip any legacy `http_ip` attribute on `source "proxmox-iso"` so
+		// Packer validation never fails with `An argument named "http_ip" is not expected here`.
+		if sourceBody.GetAttribute("http_ip") != nil {
+			sourceBody.RemoveAttribute("http_ip")
+			res.Changed = true
+		}
+
 		if opts.EdgeProxy.Enabled {
 			hasHTTP := sourceBody.GetAttribute("http_directory") != nil || sourceBody.GetAttribute("http_content") != nil
 			if hasHTTP && sourceBody.GetAttribute("http_bind_address") == nil && opts.EdgeProxy.HTTPBindAddr != "" {
 				// Packer's HTTPConfig forbids setting both http_interface and http_bind_address.
 				sourceBody.RemoveAttribute("http_interface")
 				sourceBody.SetAttributeValue("http_bind_address", cty.StringVal(opts.EdgeProxy.HTTPBindAddr))
-				if opts.EdgeProxy.HTTPIP != "" && sourceBody.GetAttribute("http_ip") == nil {
-					sourceBody.SetAttributeValue("http_ip", cty.StringVal(opts.EdgeProxy.HTTPIP))
-				}
 				if opts.EdgeProxy.HTTPPort > 0 {
 					portVal := cty.NumberIntVal(int64(opts.EdgeProxy.HTTPPort))
 					sourceBody.SetAttributeValue("http_port_min", portVal)
 					sourceBody.SetAttributeValue("http_port_max", portVal)
 				}
 				res.Changed = true
+			}
+			// When Packer binds its HTTP preseed server to 127.0.0.1 inside the ludus
+			// container and reverse-forwards via ludus-edge (192.0.2.254), Packer's own
+			// `{{ .HTTPIP }}` template variable would resolve to 127.0.0.1 (the guest VM's
+			// loopback). Rewrite literal `{{ .HTTPIP }}` in boot_command to ludus-edge's NAT IP.
+			if hasHTTP && opts.EdgeProxy.HTTPIP != "" {
+				if bootAttr := sourceBody.GetAttribute("boot_command"); bootAttr != nil {
+					tokens := bootAttr.Expr().BuildTokens(nil)
+					bootChanged := false
+					for _, tok := range tokens {
+						if tok.Type == hclsyntax.TokenQuotedLit && packerBootCmdHTTPIPPattern.Match(tok.Bytes) {
+							tok.Bytes = packerBootCmdHTTPIPPattern.ReplaceAll(tok.Bytes, []byte(opts.EdgeProxy.HTTPIP))
+							bootChanged = true
+						}
+					}
+					if bootChanged {
+						sourceBody.SetAttributeRaw("boot_command", tokens)
+						res.Changed = true
+					}
+				}
 			}
 
 			commRaw := strings.Trim(hclAttrRawText(sourceBody.GetAttribute("communicator")), `"`)
@@ -348,6 +390,11 @@ func preparePackerJSONBytes(src []byte, opts packerStageOptions) (packerStageRes
 			}
 		}
 
+		if _, hasLegacyHTTPIP := builder["http_ip"]; hasLegacyHTTPIP {
+			delete(builder, "http_ip")
+			res.Changed = true
+		}
+
 		if opts.EdgeProxy.Enabled {
 			_, hasHTTPDir := builder["http_directory"]
 			_, hasHTTPContent := builder["http_content"]
@@ -355,14 +402,21 @@ func preparePackerJSONBytes(src []byte, opts packerStageOptions) (packerStageRes
 			if (hasHTTPDir || hasHTTPContent) && !hasBindAddr && opts.EdgeProxy.HTTPBindAddr != "" {
 				delete(builder, "http_interface")
 				builder["http_bind_address"] = opts.EdgeProxy.HTTPBindAddr
-				if _, hasHTTPIP := builder["http_ip"]; !hasHTTPIP && opts.EdgeProxy.HTTPIP != "" {
-					builder["http_ip"] = opts.EdgeProxy.HTTPIP
-				}
 				if opts.EdgeProxy.HTTPPort > 0 {
 					builder["http_port_min"] = int(opts.EdgeProxy.HTTPPort)
 					builder["http_port_max"] = int(opts.EdgeProxy.HTTPPort)
 				}
 				res.Changed = true
+			}
+			if (hasHTTPDir || hasHTTPContent) && opts.EdgeProxy.HTTPIP != "" {
+				if bootCmds, ok := builder["boot_command"].([]any); ok {
+					for i, item := range bootCmds {
+						if s, ok := item.(string); ok && packerBootCmdHTTPIPPattern.MatchString(s) {
+							bootCmds[i] = packerBootCmdHTTPIPPattern.ReplaceAllString(s, opts.EdgeProxy.HTTPIP)
+							res.Changed = true
+						}
+					}
+				}
 			}
 
 			commStr, _ := builder["communicator"].(string)

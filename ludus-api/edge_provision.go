@@ -176,7 +176,7 @@ func BuildEdgeProxyEnvVars() map[string]string {
 	addHost(ServerConfiguration.EdgeVMIP)
 	noProxy := strings.Join(noProxyItems, ",")
 
-	sshArgs := fmt.Sprintf("-C -o ControlMaster=auto -o ControlPersist=60s -o ProxyCommand=\"%s --proxy-dial %%h %%p\"", execPath)
+	sshArgs := fmt.Sprintf("-C -o ControlMaster=auto -o ControlPersist=60s -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ProxyCommand=\"%s --proxy-dial %%h %%p\"", execPath)
 
 	return map[string]string{
 		"ANSIBLE_SSH_ARGS":           sshArgs,
