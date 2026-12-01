@@ -337,6 +337,68 @@ Build 'proxmox-iso.custom' errored: failed to download ISO with all the provided
 	}
 }
 
+func TestRewriteDebianCDImageURL_USMirror(t *testing.T) {
+	t.Setenv("LUDUS_DEBIAN_ISO_MIRROR", "")
+
+	cases := []struct {
+		in      string
+		want    string
+		changed bool
+	}{
+		{
+			in:      "https://cdimage.debian.org/cdimage/archive/11.7.0/amd64/iso-cd/debian-11.7.0-amd64-netinst.iso",
+			want:    "https://mirror.math.princeton.edu/pub/debian-cd/11.7.0/amd64/iso-cd/debian-11.7.0-amd64-netinst.iso",
+			changed: true,
+		},
+		{
+			in:      "https://cdimage.debian.org/cdimage/archive/12.1.0/amd64/iso-cd/debian-12.1.0-amd64-netinst.iso",
+			want:    "https://mirror.math.princeton.edu/pub/debian-cd/12.1.0/amd64/iso-cd/debian-12.1.0-amd64-netinst.iso",
+			changed: true,
+		},
+		{
+			in:      "https://cdimage.debian.org/debian-cd/current/amd64/iso-cd/debian-13.7.0-amd64-netinst.iso",
+			want:    "https://mirror.math.princeton.edu/pub/debian-cd/13.7.0/amd64/iso-cd/debian-13.7.0-amd64-netinst.iso",
+			changed: true,
+		},
+		{
+			in:      "https://cdimage.debian.org/cdimage/archive/10.13.0/amd64/iso-cd/debian-10.13.0-amd64-netinst.iso",
+			want:    "https://cdimage.debian.org/cdimage/archive/10.13.0/amd64/iso-cd/debian-10.13.0-amd64-netinst.iso",
+			changed: false,
+		},
+	}
+
+	for _, tc := range cases {
+		got, ok := rewriteDebianCDImageURL(tc.in)
+		if ok != tc.changed || got != tc.want {
+			t.Errorf("rewriteDebianCDImageURL(%q) = (%q, %v), want (%q, %v)", tc.in, got, ok, tc.want, tc.changed)
+		}
+	}
+
+	deb11HCL := `
+variable "iso_url" {
+  type    = string
+  default = "https://cdimage.debian.org/cdimage/archive/11.7.0/amd64/iso-cd/debian-11.7.0-amd64-netinst.iso"
+}
+
+source "proxmox-iso" "debian11" {
+  boot_iso {
+    iso_url          = "${var.iso_url}"
+    iso_download_pve = true
+  }
+}
+`
+	res, err := preparePackerTemplateBytes([]byte(deb11HCL), "debian11.pkr.hcl", packerStageOptions{})
+	if err != nil {
+		t.Fatalf("prepare deb11HCL: %v", err)
+	}
+	if !res.Changed {
+		t.Fatalf("expected Changed=true when rewriting variable iso_url default")
+	}
+	if !strings.Contains(string(res.Content), "https://mirror.math.princeton.edu/pub/debian-cd/11.7.0/amd64/iso-cd/debian-11.7.0-amd64-netinst.iso") {
+		t.Errorf("expected Princeton US mirror URL in staged HCL:\n%s", string(res.Content))
+	}
+}
+
 func TestBuildVMFromTemplateWithPacker_AutoFallbackAndCachedFastPath(t *testing.T) {
 	resetPVEDirectISODownloadCache()
 	t.Cleanup(resetPVEDirectISODownloadCache)

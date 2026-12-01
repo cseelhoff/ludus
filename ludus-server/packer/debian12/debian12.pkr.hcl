@@ -11,7 +11,7 @@ variable "os" {
 
 variable "iso_url" {
   type    = string
-  default = "https://cdimage.debian.org/cdimage/archive/12.1.0/amd64/iso-cd/debian-12.1.0-amd64-netinst.iso"
+  default = "https://mirror.math.princeton.edu/pub/debian-cd/12.1.0/amd64/iso-cd/debian-12.1.0-amd64-netinst.iso"
 }
 
 variable "vm_cpu_cores" {

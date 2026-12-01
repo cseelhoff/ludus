@@ -17,7 +17,153 @@ import (
 	"github.com/zclconf/go-cty/cty"
 )
 
-var packerBootCmdHTTPIPPattern = regexp.MustCompile(`\{\{\s*\.HTTPIP\s*\}\}`)
+const defaultDebianUSISOMirror = "https://mirror.math.princeton.edu/pub/debian-cd"
+
+var (
+	packerBootCmdHTTPIPPattern = regexp.MustCompile(`\{\{\s*\.HTTPIP\s*\}\}`)
+	debianCDImageURLPattern    = regexp.MustCompile(`https?://cdimage\.debian\.org/[^\s"']+`)
+	debianISOFilenameVerRegex  = regexp.MustCompile(`debian-(?:live-|edu-|mac-)?([0-9]+\.[0-9]+\.[0-9]+)-`)
+)
+
+func activeDebianISOMirror() string {
+	if raw := strings.TrimSpace(os.Getenv("LUDUS_DEBIAN_ISO_MIRROR")); raw != "" {
+		if strings.EqualFold(raw, "off") || strings.EqualFold(raw, "false") || strings.EqualFold(raw, "none") {
+			return ""
+		}
+		return strings.TrimRight(raw, "/")
+	}
+	return defaultDebianUSISOMirror
+}
+
+func isPrincetonSupportedDebianVersion(ver string) bool {
+	clean := strings.TrimSuffix(strings.TrimSpace(ver), "-live")
+	parts := strings.Split(clean, ".")
+	if len(parts) < 2 {
+		return false
+	}
+	major, err1 := strconv.Atoi(parts[0])
+	minor, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return major >= 12 || (major == 11 && minor >= 2)
+}
+
+// rewriteDebianCDImageURL rewrites Swedish `cdimage.debian.org` ISO URLs to a
+// US mirror (`mirror.math.princeton.edu/pub/debian-cd` by default) for all
+// mirrored Debian releases (11.2.0+, 12.x, 13.x+, and `current`).
+func rewriteDebianCDImageURL(rawURL string) (string, bool) {
+	mirrorBase := activeDebianISOMirror()
+	if mirrorBase == "" {
+		return rawURL, false
+	}
+
+	var rest string
+	switch {
+	case strings.HasPrefix(rawURL, "https://cdimage.debian.org/"):
+		rest = strings.TrimPrefix(rawURL, "https://cdimage.debian.org/")
+	case strings.HasPrefix(rawURL, "http://cdimage.debian.org/"):
+		rest = strings.TrimPrefix(rawURL, "http://cdimage.debian.org/")
+	default:
+		return rawURL, false
+	}
+
+	switch {
+	case strings.HasPrefix(rest, "cdimage/archive/"):
+		sub := strings.TrimPrefix(rest, "cdimage/archive/")
+		ver, tail, ok := strings.Cut(sub, "/")
+		if !ok || !isPrincetonSupportedDebianVersion(ver) {
+			return rawURL, false
+		}
+		return mirrorBase + "/" + ver + "/" + tail, true
+
+	case strings.HasPrefix(rest, "debian-cd/"):
+		sub := strings.TrimPrefix(rest, "debian-cd/")
+		dir, tail, ok := strings.Cut(sub, "/")
+		if ok && (dir == "current" || dir == "current-live") {
+			if m := debianISOFilenameVerRegex.FindStringSubmatch(tail); len(m) == 2 && isPrincetonSupportedDebianVersion(m[1]) {
+				if dir == "current-live" {
+					dir = m[1] + "-live"
+				} else {
+					dir = m[1]
+				}
+				return mirrorBase + "/" + dir + "/" + tail, true
+			}
+		}
+		return mirrorBase + "/" + sub, true
+
+	default:
+		return rawURL, false
+	}
+}
+
+func rewriteDebianURLsInString(s string) (string, bool) {
+	changed := false
+	rewritten := debianCDImageURLPattern.ReplaceAllStringFunc(s, func(match string) string {
+		if repl, ok := rewriteDebianCDImageURL(match); ok {
+			changed = true
+			return repl
+		}
+		return match
+	})
+	return rewritten, changed
+}
+
+func rewriteHCLBodyDebianURLs(body *hclwrite.Body) bool {
+	if body == nil {
+		return false
+	}
+	changed := false
+	for name, attr := range body.Attributes() {
+		tokens := attr.Expr().BuildTokens(nil)
+		attrChanged := false
+		for _, tok := range tokens {
+			if tok.Type == hclsyntax.TokenQuotedLit {
+				if repl, ok := rewriteDebianURLsInString(string(tok.Bytes)); ok {
+					tok.Bytes = []byte(repl)
+					attrChanged = true
+				}
+			}
+		}
+		if attrChanged {
+			body.SetAttributeRaw(name, tokens)
+			changed = true
+		}
+	}
+	for _, block := range body.Blocks() {
+		if rewriteHCLBodyDebianURLs(block.Body()) {
+			changed = true
+		}
+	}
+	return changed
+}
+
+func rewriteJSONDebianURLs(v any) (any, bool) {
+	switch typed := v.(type) {
+	case string:
+		return rewriteDebianURLsInString(typed)
+	case map[string]any:
+		changed := false
+		for k, elem := range typed {
+			if next, ok := rewriteJSONDebianURLs(elem); ok {
+				typed[k] = next
+				changed = true
+			}
+		}
+		return typed, changed
+	case []any:
+		changed := false
+		for i, elem := range typed {
+			if next, ok := rewriteJSONDebianURLs(elem); ok {
+				typed[i] = next
+				changed = true
+			}
+		}
+		return typed, changed
+	default:
+		return v, false
+	}
+}
 
 // packerEdgeProxyOptions holds ludus-edge HTTP preseed and SSH SOCKS5 settings
 // injected into external Packer templates that do not declare Ludus's
@@ -218,6 +364,9 @@ func preparePackerHCLBytes(src []byte, filename string, opts packerStageOptions)
 	}
 
 	rootBody := file.Body()
+	if rewriteHCLBodyDebianURLs(rootBody) {
+		res.Changed = true
+	}
 	for _, block := range rootBody.Blocks() {
 		if block.Type() != "source" {
 			continue
@@ -338,6 +487,10 @@ func preparePackerJSONBytes(src []byte, opts packerStageOptions) (packerStageRes
 	var doc map[string]any
 	if err := json.Unmarshal(src, &doc); err != nil {
 		return res, fmt.Errorf("parsing JSON packer template: %w", err)
+	}
+
+	if _, urlChanged := rewriteJSONDebianURLs(doc); urlChanged {
+		res.Changed = true
 	}
 
 	buildersRaw, ok := doc["builders"].([]any)
