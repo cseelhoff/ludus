@@ -529,3 +529,87 @@ source "proxmox-iso" "debian11" {
 		t.Errorf("unexpected invocation sequence:\n%s", string(invBytes))
 	}
 }
+
+func TestStagePackerTemplateFile_ArchivedDebianSecurityHost(t *testing.T) {
+	deb11Dir := t.TempDir()
+	httpDir := filepath.Join(deb11Dir, "http")
+	if err := os.MkdirAll(httpDir, 0755); err != nil {
+		t.Fatalf("mkdir http: %v", err)
+	}
+	origPreseed := "#d-i apt-setup/security_host string security.debian.org\nd-i mirror/http/hostname string deb.debian.org\n"
+	preseedPath := filepath.Join(httpDir, "debian-11-preseed.cfg")
+	if err := os.WriteFile(preseedPath, []byte(origPreseed), 0644); err != nil {
+		t.Fatalf("write preseed: %v", err)
+	}
+	pkrPath := filepath.Join(deb11Dir, "debian11.pkr.hcl")
+	pkrContent := `
+source "proxmox-iso" "debian11" {
+  http_directory = "http"
+  boot_iso {
+    iso_url          = "https://mirror.math.princeton.edu/pub/debian-cd/11.7.0/amd64/iso-cd/debian-11.7.0-amd64-netinst.iso"
+    iso_download_pve = false
+  }
+}
+`
+	if err := os.WriteFile(pkrPath, []byte(pkrContent), 0644); err != nil {
+		t.Fatalf("write pkr: %v", err)
+	}
+
+	stagedPath, cleanup, _, err := stagePackerTemplateFile(pkrPath, packerStageOptions{})
+	if err != nil {
+		t.Fatalf("stagePackerTemplateFile: %v", err)
+	}
+	defer cleanup()
+
+	if stagedPath == pkrPath {
+		t.Fatalf("expected archived Debian 11 template with commented security_host to be staged")
+	}
+
+	stagedDir := filepath.Dir(stagedPath)
+	stagedPkr, err := os.ReadFile(stagedPath)
+	if err != nil {
+		t.Fatalf("read staged pkr: %v", err)
+	}
+	expectedHTTPDir := filepath.Join(stagedDir, "http")
+	if !strings.Contains(string(stagedPkr), expectedHTTPDir) {
+		t.Errorf("expected staged http_directory = %q, got:\n%s", expectedHTTPDir, string(stagedPkr))
+	}
+
+	stagedPreseed, err := os.ReadFile(filepath.Join(expectedHTTPDir, "debian-11-preseed.cfg"))
+	if err != nil {
+		t.Fatalf("read staged preseed: %v", err)
+	}
+	if !strings.Contains(string(stagedPreseed), "d-i apt-setup/security_host string archive.debian.org") {
+		t.Errorf("expected staged preseed to set archive.debian.org security_host:\n%s", string(stagedPreseed))
+	}
+
+	diskPreseed, _ := os.ReadFile(preseedPath)
+	if string(diskPreseed) != origPreseed {
+		t.Errorf("original preseed on disk was mutated")
+	}
+
+	// Debian 12 must NOT rewrite security_host.
+	deb12Dir := t.TempDir()
+	deb12HTTP := filepath.Join(deb12Dir, "http")
+	_ = os.MkdirAll(deb12HTTP, 0755)
+	_ = os.WriteFile(filepath.Join(deb12HTTP, "debian-12-preseed.cfg"), []byte(origPreseed), 0644)
+	deb12Pkr := filepath.Join(deb12Dir, "debian12.pkr.hcl")
+	_ = os.WriteFile(deb12Pkr, []byte(`
+source "proxmox-iso" "debian12" {
+  http_directory = "http"
+  boot_iso {
+    iso_url          = "https://mirror.math.princeton.edu/pub/debian-cd/12.1.0/amd64/iso-cd/debian-12.1.0-amd64-netinst.iso"
+    iso_download_pve = false
+  }
+}
+`), 0644)
+	staged12, cleanup12, _, err := stagePackerTemplateFile(deb12Pkr, packerStageOptions{})
+	if err != nil {
+		t.Fatalf("stage deb12: %v", err)
+	}
+	defer cleanup12()
+	if staged12 != deb12Pkr {
+		t.Errorf("expected Debian 12 template not to stage archived security_host, got %s", staged12)
+	}
+}
+

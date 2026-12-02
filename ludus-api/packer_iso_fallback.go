@@ -49,6 +49,88 @@ func isPrincetonSupportedDebianVersion(ver string) bool {
 	return major >= 12 || (major == 11 && minor >= 2)
 }
 
+// hasArchivedDebianSecurityISO reports whether a Packer template references a
+// Debian <= 11 ISO whose `-security` pool moved from `security.debian.org` to
+// `archive.debian.org` after Bullseye/Buster LTS end-of-life.
+func hasArchivedDebianSecurityISO(src []byte) bool {
+	for _, m := range debianISOFilenameVerRegex.FindAllSubmatch(src, -1) {
+		if len(m) < 2 {
+			continue
+		}
+		parts := strings.Split(string(m[1]), ".")
+		if len(parts) < 1 {
+			continue
+		}
+		if major, err := strconv.Atoi(parts[0]); err == nil && major > 0 && major <= 11 {
+			return true
+		}
+	}
+	return false
+}
+
+func preseedHasActiveSecurityHost(content []byte) bool {
+	for _, line := range strings.Split(string(content), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if strings.Contains(trimmed, "apt-setup/security_host") {
+			return true
+		}
+	}
+	return false
+}
+
+func stageArchivedDebianHTTPDir(origDir, stageDir string) (string, error) {
+	origHTTP := filepath.Join(origDir, "http")
+	entries, err := os.ReadDir(origHTTP)
+	if err != nil {
+		return "", nil
+	}
+
+	needsPatch := false
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.Contains(strings.ToLower(entry.Name()), "preseed") {
+			continue
+		}
+		data, rErr := os.ReadFile(filepath.Join(origHTTP, entry.Name()))
+		if rErr == nil && !preseedHasActiveSecurityHost(data) {
+			needsPatch = true
+			break
+		}
+	}
+	if !needsPatch {
+		return "", nil
+	}
+
+	stagedHTTP := filepath.Join(stageDir, "http")
+	if err := os.MkdirAll(stagedHTTP, 0700); err != nil {
+		return "", err
+	}
+	for _, entry := range entries {
+		srcPath := filepath.Join(origHTTP, entry.Name())
+		dstPath := filepath.Join(stagedHTTP, entry.Name())
+		if entry.IsDir() {
+			_ = os.Symlink(srcPath, dstPath)
+			continue
+		}
+		data, rErr := os.ReadFile(srcPath)
+		if rErr != nil {
+			return "", rErr
+		}
+		if strings.Contains(strings.ToLower(entry.Name()), "preseed") && !preseedHasActiveSecurityHost(data) {
+			if len(data) > 0 && data[len(data)-1] != '\n' {
+				data = append(data, '\n')
+			}
+			data = append(data, []byte("d-i apt-setup/security_host string archive.debian.org\n")...)
+		}
+		if wErr := os.WriteFile(dstPath, data, 0600); wErr != nil {
+			return "", wErr
+		}
+	}
+	return stagedHTTP, nil
+}
+
 // rewriteDebianCDImageURL rewrites Swedish `cdimage.debian.org` ISO URLs to a
 // US mirror (`mirror.math.princeton.edu/pub/debian-cd` by default) for all
 // mirrored Debian releases (11.2.0+, 12.x, 13.x+, and `current`).
@@ -181,6 +263,7 @@ type packerEdgeProxyOptions struct {
 // copy of a `.pkr.hcl` or `.pkr.json` file without mutating the source template.
 type packerStageOptions struct {
 	DisablePVEDownload bool
+	StagedHTTPDir      string
 	EdgeProxy          packerEdgeProxyOptions
 }
 
@@ -295,20 +378,47 @@ func stagePackerTemplateFile(packerFile string, opts packerStageOptions) (string
 		return "", noopCleanup, false, fmt.Errorf("reading packer template %s: %w", packerFile, err)
 	}
 
+	origDir := filepath.Dir(packerFile)
+	var stageDir string
+	cleanup := noopCleanup
+
+	if hasArchivedDebianSecurityISO(src) {
+		tmpDir, mErr := os.MkdirTemp("", "ludus-packer-stage-*")
+		if mErr != nil {
+			return "", noopCleanup, false, fmt.Errorf("creating staged packer dir: %w", mErr)
+		}
+		stagedHTTP, hErr := stageArchivedDebianHTTPDir(origDir, tmpDir)
+		if hErr != nil {
+			_ = os.RemoveAll(tmpDir)
+			return "", noopCleanup, false, fmt.Errorf("staging archived Debian preseed dir: %w", hErr)
+		}
+		if stagedHTTP != "" {
+			stageDir = tmpDir
+			cleanup = func() { _ = os.RemoveAll(stageDir) }
+			opts.StagedHTTPDir = stagedHTTP
+		} else {
+			_ = os.RemoveAll(tmpDir)
+		}
+	}
+
 	res, err := preparePackerTemplateBytes(src, packerFile, opts)
 	if err != nil {
+		cleanup()
 		return "", noopCleanup, false, err
 	}
 	if !res.Changed {
+		cleanup()
 		return packerFile, noopCleanup, res.HasPVEDownload, nil
 	}
 
-	stageDir, err := os.MkdirTemp("", "ludus-packer-stage-*")
-	if err != nil {
-		return "", noopCleanup, res.HasPVEDownload, fmt.Errorf("creating staged packer dir: %w", err)
-	}
-	cleanup := func() {
-		_ = os.RemoveAll(stageDir)
+	if stageDir == "" {
+		stageDir, err = os.MkdirTemp("", "ludus-packer-stage-*")
+		if err != nil {
+			return "", noopCleanup, res.HasPVEDownload, fmt.Errorf("creating staged packer dir: %w", err)
+		}
+		cleanup = func() {
+			_ = os.RemoveAll(stageDir)
+		}
 	}
 
 	stagedPath := filepath.Join(stageDir, filepath.Base(packerFile))
@@ -319,11 +429,13 @@ func stagePackerTemplateFile(packerFile string, opts packerStageOptions) (string
 
 	// Symlink sibling files/directories (e.g. http/, ansible/, scripts/, iso/) so templates
 	// referencing ${path.root}/... resolve identically to the original template directory.
-	origDir := filepath.Dir(packerFile)
 	if entries, readErr := os.ReadDir(origDir); readErr == nil {
 		baseName := filepath.Base(packerFile)
 		for _, entry := range entries {
 			if entry.Name() == baseName {
+				continue
+			}
+			if opts.StagedHTTPDir != "" && entry.Name() == "http" {
 				continue
 			}
 			_ = os.Symlink(filepath.Join(origDir, entry.Name()), filepath.Join(stageDir, entry.Name()))
@@ -404,6 +516,11 @@ func preparePackerHCLBytes(src []byte, filename string, opts packerStageOptions)
 		// Packer validation never fails with `An argument named "http_ip" is not expected here`.
 		if sourceBody.GetAttribute("http_ip") != nil {
 			sourceBody.RemoveAttribute("http_ip")
+			res.Changed = true
+		}
+
+		if opts.StagedHTTPDir != "" && sourceBody.GetAttribute("http_directory") != nil {
+			sourceBody.SetAttributeValue("http_directory", cty.StringVal(opts.StagedHTTPDir))
 			res.Changed = true
 		}
 
@@ -546,6 +663,13 @@ func preparePackerJSONBytes(src []byte, opts packerStageOptions) (packerStageRes
 		if _, hasLegacyHTTPIP := builder["http_ip"]; hasLegacyHTTPIP {
 			delete(builder, "http_ip")
 			res.Changed = true
+		}
+
+		if opts.StagedHTTPDir != "" {
+			if _, hasHTTPDir := builder["http_directory"]; hasHTTPDir {
+				builder["http_directory"] = opts.StagedHTTPDir
+				res.Changed = true
+			}
 		}
 
 		if opts.EdgeProxy.Enabled {

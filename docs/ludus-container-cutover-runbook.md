@@ -14,7 +14,7 @@ This runbook covers deploying the rootless containerized **Ludus (`ludus-server`
 
 ---
 
-## 2. Step 1 — One-Time Proxmox Service Token & Hub Tap Prep (`pve-prod-02`)
+## 2. Step 1 — One-Time Proxmox Service Token & Legacy Host Guard Cleanup (`pve-prod-02`)
 
 1. Copy and execute `docker/proxmox-bootstrap-token.sh` once as `root` on `pve-prod-02` (`10.0.20.12`):
 
@@ -30,12 +30,19 @@ What this script configures idempotently:
 - Explicit `NoAccess` blast-radius fences on `/nodes/pve-prod-01`, `/nodes/pve-prod-03`, `/pool/{SOC-Range,soc-first-proof,Internal-Infrastructure,Test-Infrastructure,Range-Infrastructure}`, and `/vms/10000`.
 - Resource pools `SHARED` and `ADMIN`, SDN Simple zone `ludus` + transit VNet `ludusnat`, and non-privilege-separated token `ludus-svc@pve!controller` (`privsep=0`, created via `pvesh create ... --output-format json` for Proxmox VE 9.2 compatibility).
 
-2. Before starting `ludus` (which assigns `192.0.2.254/24` on `ludusnat` to `ludus-edge` VM `123`), stop legacy `ludus-ctrl` (`VM 122`) without deleting it (preserving instant rollback) and allow `tap123i1` in `/usr/local/sbin/soc-ludus-ctrl-hub.sh`:
+2. Before starting `ludus` (which assigns `192.0.2.254/24` on `ludusnat` to `ludus-edge` VM `123`, where `ludus-edge` enforces all `192.0.2.0/24 -> RFC1918` NAT/egress isolation in-guest), stop legacy `ludus-ctrl` (`VM 122`) without deleting it (preserving instant rollback) and remove any legacy `soc-range` host-level `ludusnat` `nftables` guards so `ludusnat` uses native Proxmox SDN bridging:
 
 ```bash
 ssh root@10.0.20.12 '
   qm set 122 --onboot 0
-  qm shutdown 122 && qm wait 122
+  qm shutdown 122 && qm wait 122 || true
+  systemctl disable --now soc-ludus-ctrl-hub.service soc-build-guard.service 2>/dev/null || true
+  rm -f /etc/systemd/system/soc-ludus-ctrl-hub.service \
+        /etc/systemd/system/soc-build-guard.service.wants/soc-ludus-ctrl-hub.service \
+        /usr/local/sbin/soc-ludus-ctrl-hub.sh
+  systemctl daemon-reload
+  nft delete table bridge soc_range_build_l2 2>/dev/null || true
+  nft delete table inet soc_range_build 2>/dev/null || true
 '
 ```
 
@@ -100,8 +107,7 @@ Expected first-boot sequence:
 2. `ludus-entrypoint.sh` seeds `/opt/ludus/resources/ludus-edge.iso`, Packer plugins, global Ansible collections/roles, and renders `/opt/ludus/config.yml` + `0600` secret files under `/opt/ludus/db/.secrets/`.
 3. `VerifyProxmoxServiceToken` verifies Proxmox VE 9 API connectivity over `:8006` and confirms `/pool/SHARED`, `/pool/ADMIN`, SDN zone `ludus`, and `ludusnat`.
 4. `ReconcileEdgeVMAndProxy` uploads `ludus-edge.iso` to `fs-storage` on `pve-prod-02`, creates & boots VM `123` (`ludus-edge` at `10.0.20.182` + `192.0.2.254/24`), generates mTLS 1.3 Root CA + client/server certs in `/opt/ludus/db/edge/`, and seals `https://10.0.20.182:8444/v1/bootstrap` over mTLS 1.3.
-5. On `pve-prod-02`, re-run `/usr/local/sbin/soc-ludus-ctrl-hub.sh` once VM `123` is up so `tap123i1` is accepted by `soc_range_build_l2`.
-6. `ludus-admin` (`127.0.0.1:8081`) runs PocketBase migrations, seeds emergency admin `CA`, registers Keycloak OIDC, and starts `ludus` user API (`0.0.0.0:8080`).
+5. `ludus-admin` (`127.0.0.1:8081`) runs PocketBase migrations, seeds emergency admin `CA`, registers Keycloak OIDC, and starts `ludus` user API (`0.0.0.0:8080`).
 
 ---
 

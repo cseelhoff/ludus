@@ -123,7 +123,7 @@ fi
 MGMT_IF="eth0"
 NAT_IF="eth1"
 NAT_CIDR="192.0.2.254/24"
-UPSTREAM_DNS="1.1.1.1"
+UPSTREAM_DNS_SERVERS="1.1.1.1 8.8.8.8"
 
 if [ -n "$CIDATA_DEV" ] && mount -o ro "$CIDATA_DEV" "$CIDATA_MNT" 2>/dev/null; then
     log "Mounted Cloud-Init cidata from $CIDATA_DEV"
@@ -138,17 +138,18 @@ if [ -n "$CIDATA_DEV" ] && mount -o ro "$CIDATA_DEV" "$CIDATA_MNT" 2>/dev/null; 
         fi
     fi
 
-    # Parse Cloud-Init v1 network-config (emits: IFACE|MAC|MODE|ADDR|NETMASK|GW|DNS)
+    # Parse Cloud-Init v1 network-config physical interfaces (emits: IFACE|MAC|MODE|ADDR|NETMASK|GW)
+    # and optional explicit nameserver list separately (since nameserver blocks trail physical blocks).
     if [ -f "$CIDATA_MNT/network-config" ]; then
         PARSED_NET=$(awk '
             function flush_if() {
                 if (name != "") {
-                    printf "%s|%s|%s|%s|%s|%s|%s\n", name, mac, mode, addr, mask, gw, dns
+                    printf "%s|%s|%s|%s|%s|%s\n", name, mac, mode, addr, mask, gw
                 }
                 name=""; mac=""; mode=""; addr=""; mask=""; gw=""
             }
-            /^[[:space:]]*-[[:space:]]*type:[[:space:]]*physical/ { flush_if(); in_phys=1; in_nameserver=0; next }
-            /^[[:space:]]*-[[:space:]]*type:[[:space:]]*nameserver/ { flush_if(); in_phys=0; in_nameserver=1; next }
+            /^[[:space:]]*-[[:space:]]*type:[[:space:]]*physical/ { flush_if(); in_phys=1; next }
+            /^[[:space:]]*-[[:space:]]*type:[[:space:]]*/ { flush_if(); in_phys=0; next }
             in_phys && /^[[:space:]]*name:/ { gsub(/["'\'']/, "", $2); name=$2; next }
             in_phys && /^[[:space:]]*mac_address:/ { gsub(/["'\'']/, "", $2); mac=$2; next }
             in_phys && /^[[:space:]]*-[[:space:]]*type:[[:space:]]*(static|dhcp)/ {
@@ -157,13 +158,22 @@ if [ -n "$CIDATA_DEV" ] && mount -o ro "$CIDATA_DEV" "$CIDATA_MNT" 2>/dev/null; 
             in_phys && /^[[:space:]]*address:/ { gsub(/["'\'']/, "", $2); addr=$2; next }
             in_phys && /^[[:space:]]*netmask:/ { gsub(/["'\'']/, "", $2); mask=$2; next }
             in_phys && /^[[:space:]]*gateway:/ { gsub(/["'\'']/, "", $2); gw=$2; next }
-            in_nameserver && /^[[:space:]]*-[[:space:]]*[0-9]+\./ {
-                line=$0; sub(/^[[:space:]]*-[[:space:]]*/, "", line); gsub(/["'\''[:space:]]/, "", line)
-                if (dns == "") dns=line
-                next
-            }
             END { flush_if() }
         ' "$CIDATA_MNT/network-config")
+
+        PARSED_DNS=$(awk '
+            /^[[:space:]]*-[[:space:]]*type:[[:space:]]*nameserver/ { in_ns=1; next }
+            /^[[:space:]]*-[[:space:]]*type:[[:space:]]*/ { in_ns=0; next }
+            in_ns {
+                while (match($0, /[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/)) {
+                    ip = substr($0, RSTART, RLENGTH)
+                    out = (out == "" ? ip : out " " ip)
+                    $0 = substr($0, RSTART + RLENGTH)
+                }
+            }
+            END { if (out != "") print out }
+        ' "$CIDATA_MNT/network-config")
+        [ -n "$PARSED_DNS" ] && UPSTREAM_DNS_SERVERS="$PARSED_DNS"
 
         IFS='
 '
@@ -175,7 +185,6 @@ if [ -n "$CIDATA_DEV" ] && mount -o ro "$CIDATA_DEV" "$CIDATA_MNT" 2>/dev/null; 
             p_addr=$(printf '%s' "$entry" | cut -d'|' -f4)
             p_mask=$(printf '%s' "$entry" | cut -d'|' -f5)
             p_gw=$(printf '%s' "$entry" | cut -d'|' -f6)
-            p_dns=$(printf '%s' "$entry" | cut -d'|' -f7)
 
             real_if=$(find_iface_by_mac_or_name "$p_name" "$p_mac")
             ip link set "$real_if" up || true
@@ -192,7 +201,6 @@ if [ -n "$CIDATA_DEV" ] && mount -o ro "$CIDATA_DEV" "$CIDATA_MNT" 2>/dev/null; 
                 if [ -n "$p_gw" ]; then
                     ip route replace default via "$p_gw" dev "$real_if"
                     MGMT_IF="$real_if"
-                    [ -z "$p_dns" ] && UPSTREAM_DNS="$p_gw"
                 fi
                 case "$cidr" in
                     192.0.2.*)
@@ -201,7 +209,6 @@ if [ -n "$CIDATA_DEV" ] && mount -o ro "$CIDATA_DEV" "$CIDATA_MNT" 2>/dev/null; 
                         ;;
                 esac
             fi
-            [ -n "$p_dns" ] && UPSTREAM_DNS="$p_dns"
         done
         unset IFS
     fi
@@ -217,7 +224,13 @@ if ip link show "$NAT_IF" >/dev/null 2>&1; then
 fi
 
 NAT_IP=${NAT_CIDR%/*}
-printf 'nameserver %s\n' "$UPSTREAM_DNS" > /etc/resolv.conf
+: > /etc/resolv.conf
+DNSMASQ_SERVERS=""
+for dns_srv in $UPSTREAM_DNS_SERVERS; do
+    printf 'nameserver %s\n' "$dns_srv" >> /etc/resolv.conf
+    DNSMASQ_SERVERS="${DNSMASQ_SERVERS}server=${dns_srv}
+"
+done
 
 # 4. Enable kernel IPv4 forwarding + 153 static range routes (10.<1..153>.0.0/16 -> 192.0.2.<101..253>)
 sysctl -w net.ipv4.ip_forward=1 >/dev/null
@@ -246,6 +259,9 @@ table inet ludus_edge {
 
     chain forward {
         type filter hook forward priority 0; policy drop;
+        # Clamp TCP MSS to path MTU across VXLAN ludusnat (MTU 1450) and WireGuard wg0 (MTU 1420)
+        # so guests defaulting to 1500 MTU never hit Anycast CDN PMTU blackholes.
+        tcp flags syn / syn,rst tcp option maxseg size set rt mtu
         ct state established,related accept
         # WireGuard operators (wg0) -> Ludus range routers & tenant VMs
         iifname "wg0" oifname "${NAT_IF}" accept
@@ -281,8 +297,7 @@ listen-address=${NAT_IP}
 pid-file=/var/run/dnsmasq.pid
 dhcp-leasefile=/var/lib/misc/dnsmasq.leases
 no-resolv
-server=${UPSTREAM_DNS}
-dhcp-range=192.0.2.50,192.0.2.100,255.255.255.0,5m
+${DNSMASQ_SERVERS}dhcp-range=192.0.2.50,192.0.2.100,255.255.255.0,5m
 dhcp-option=${NAT_IF},3,${NAT_IP}
 dhcp-option=${NAT_IF},6,${NAT_IP}
 EOF
