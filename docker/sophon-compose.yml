@@ -15,14 +15,14 @@ x-sophon-oidc:
     - ludus-admins
     - ludus-users
   redirect_uris:
-    - https://${LUX_HOSTNAME:-lux}.${SOPHON_DOMAIN:-177cpt.com}/api/auth/oidc/callback
-    - https://${LUDUS_HOSTNAME:-ludus}.${SOPHON_DOMAIN:-177cpt.com}/sso/callback
-    - https://${LUDUS_HOSTNAME:-ludus}.${SOPHON_DOMAIN:-177cpt.com}/api/oauth2-redirect
+    - https://lux.177cpt.com/api/auth/oidc/callback
+    - https://ludus.177cpt.com/sso/callback
+    - https://ludus.177cpt.com/api/oauth2-redirect
     - http://localhost:19876/callback
     - http://127.0.0.1:19876/callback
   web_origins:
-    - https://${LUX_HOSTNAME:-lux}.${SOPHON_DOMAIN:-177cpt.com}
-    - https://${LUDUS_HOSTNAME:-ludus}.${SOPHON_DOMAIN:-177cpt.com}
+    - https://lux.177cpt.com
+    - https://ludus.177cpt.com
 
 x-sophon-secrets:
   LUDUS_ENCRYPTION_KEY:
@@ -170,6 +170,11 @@ services:
       - sophon.backup.group=ludus
       - sophon.backup.volumes=/app/data
       - sophon.backup.exclude=logs/,tmp/
+      - "homepage.group=Cyber Range & Security"
+      - "homepage.name=Ludus"
+      - "homepage.icon=ludus.svg"
+      - "homepage.href=https://${LUX_HOSTNAME:-lux}.${SOPHON_DOMAIN:-177cpt.com}"
+      - "homepage.description=Proxmox cyber range portal (API: ${LUDUS_HOSTNAME:-ludus}.${SOPHON_DOMAIN:-177cpt.com})"
       - "traefik.enable=${LUDUS_PUBLISH:-true}"
       - "traefik.docker.network=proxy"
       - "traefik.http.routers.lux.entrypoints=websecure"
