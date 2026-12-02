@@ -2,13 +2,16 @@ package ludusapi
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"io"
 	"ludusapi/edgeproxy"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -287,4 +290,168 @@ func TestReconcileEdgeVMAndProxyEndToEnd(t *testing.T) {
 	if envVars["HTTP_PROXY"] == "" || envVars["HTTPS_PROXY"] == "" || !strings.Contains(envVars["NO_PROXY"], "127.0.0.1") {
 		t.Fatalf("unexpected proxy env vars: %v", envVars)
 	}
+	if envVars["LUDUS_EDGE_LOCAL_PROXY"] == "" || envVars["PYTHONPATH"] == "" {
+		t.Fatalf("expected LUDUS_EDGE_LOCAL_PROXY and PYTHONPATH in BuildEdgeProxyEnvVars, got %v", envVars)
+	}
 }
+
+func TestEdgePythonSiteCustomizeWaitForRangeAndBypassLAN(t *testing.T) {
+	pyBin, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not available in test environment")
+	}
+
+	origCfg := ServerConfiguration
+	t.Cleanup(func() {
+		ResetActiveEdgeProxyClient()
+		ServerConfiguration = origCfg
+	})
+
+	// Stand up a local target listener (standing in for a range router SSH daemon)
+	// and a minimal SOCKS5 listener recording which targets traversed the proxy.
+	sshTargetLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen ssh target: %v", err)
+	}
+	defer sshTargetLn.Close()
+	go func() {
+		for {
+			c, err := sshTargetLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.WriteString(conn, "SSH-2.0-OpenSSH_9.2\r\n")
+				_, _ = io.Copy(io.Discard, conn)
+			}(c)
+		}
+	}()
+
+	directLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen direct target: %v", err)
+	}
+	defer directLn.Close()
+	var (
+		mu          sync.Mutex
+		socksDials  []string
+		directHits  int
+	)
+	go func() {
+		for {
+			c, err := directLn.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			directHits++
+			mu.Unlock()
+			_ = c.Close()
+		}
+	}()
+
+	socksLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen socks5: %v", err)
+	}
+	defer socksLn.Close()
+	go func() {
+		for {
+			c, err := socksLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				hdr := make([]byte, 2)
+				if _, err := io.ReadFull(conn, hdr); err != nil {
+					_ = conn.Close()
+					return
+				}
+				methods := make([]byte, int(hdr[1]))
+				_, _ = io.ReadFull(conn, methods)
+				_, _ = conn.Write([]byte{0x05, 0x00})
+
+				req := make([]byte, 10)
+				if _, err := io.ReadFull(conn, req); err != nil {
+					_ = conn.Close()
+					return
+				}
+				ip := net.IP(req[4:8]).String()
+				port := binary.BigEndian.Uint16(req[8:10])
+				dialed := net.JoinHostPort(ip, strings.TrimSpace(jsonNumber(int(port))))
+				mu.Lock()
+				socksDials = append(socksDials, dialed)
+				mu.Unlock()
+
+				if dialed != "192.0.2.98:22" {
+					_, _ = conn.Write([]byte{0x05, 0x04, 0, 0x01, 0, 0, 0, 0, 0, 0})
+					_ = conn.Close()
+					return
+				}
+				up, err := net.Dial("tcp", sshTargetLn.Addr().String())
+				if err != nil {
+					_, _ = conn.Write([]byte{0x05, 0x04, 0, 0x01, 0, 0, 0, 0, 0, 0})
+					_ = conn.Close()
+					return
+				}
+				_, _ = conn.Write([]byte{0x05, 0x00, 0, 0x01, 127, 0, 0, 1, 0, 0})
+				go func() {
+					_, _ = io.Copy(up, conn)
+					_ = up.Close()
+				}()
+				_, _ = io.Copy(conn, up)
+				_ = conn.Close()
+			}(c)
+		}
+	}()
+
+	ServerConfiguration.EdgeProxyEnabled = true
+	envMap := BuildEdgeProxyEnvVars()
+	envMap["LUDUS_EDGE_LOCAL_PROXY"] = socksLn.Addr().String()
+
+	directHost, directPort, _ := net.SplitHostPort(directLn.Addr().String())
+	script := `
+import socket
+# 1. Range router DHCP IP (192.0.2.98:22) must tunnel via SOCKS5 and read banner
+s = socket.create_connection(("192.0.2.98", 22), 3)
+banner = s.recv(32)
+assert b"OpenSSH" in banner, f"unexpected banner: {banner!r}"
+s.shutdown(socket.SHUT_RDWR)
+s.close()
+
+# 2. Closed tenant VM port (10.2.10.15:5986) must tunnel via SOCKS5 and raise ConnectionRefusedError
+try:
+    socket.create_connection(("10.2.10.15", 5986), 3)
+    raise AssertionError("expected ConnectionRefusedError for closed range port")
+except ConnectionRefusedError:
+    pass
+
+# 3. Non-range loopback/LAN IP must bypass SOCKS5 completely
+d = socket.create_connection((` + `"` + directHost + `", ` + directPort + `), 3)
+d.close()
+`
+	cmd := exec.Command(pyBin, "-c", script)
+	cmd.Env = os.Environ()
+	for k, v := range envMap {
+		cmd.Env = append(cmd.Env, k+"="+v)
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("python sitecustomize verification failed: %v\n%s", err, string(out))
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if directHits != 1 {
+		t.Fatalf("expected 1 direct non-range hit, got %d", directHits)
+	}
+	if len(socksDials) != 2 || socksDials[0] != "192.0.2.98:22" || socksDials[1] != "10.2.10.15:5986" {
+		t.Fatalf("unexpected SOCKS5 dials: %v", socksDials)
+	}
+}
+
+func jsonNumber(n int) string {
+	b, _ := json.Marshal(n)
+	return string(b)
+}
+
