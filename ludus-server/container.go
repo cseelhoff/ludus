@@ -332,6 +332,12 @@ func runProxyDialCLI(args []string) error {
 	if len(args) != 2 {
 		return fmt.Errorf("usage: ludus-server --proxy-dial <host> <port>")
 	}
+	// Ansible wraps ssh in sshpass (which creates a controlling PTY) when password auth
+	// is active; once OpenSSH forks its ControlPersist mux master and sshpass closes the
+	// PTY master, the kernel delivers SIGHUP to the ProxyCommand process group. Ignore
+	// SIGHUP so the persisted ControlMaster tunnel stays alive until stdin/stdout EOF.
+	signal.Ignore(syscall.SIGHUP)
+
 	target := net.JoinHostPort(strings.TrimSpace(args[0]), strings.TrimSpace(args[1]))
 
 	var cfg ludusapi.Configuration

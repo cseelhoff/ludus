@@ -194,16 +194,6 @@
     comment: "Default: Deny SSH traffic from range to this router"
     numeric: true
 
-- name: Jump all traffic from INPUT to LUDUS_DEFAULTS
-  ansible.builtin.iptables:
-    chain: INPUT
-    jump: LUDUS_DEFAULTS
-    state: present
-    action: insert
-    rule_num: 1
-    comment: "Default: Apply Ludus default routing rules"
-    numeric: true
-
 - name: Loop over each user defined rule
   ansible.builtin.include_tasks:
     firewall-rules.yml
@@ -277,6 +267,18 @@
     rule_num: 1 # This is the first rule in the LUDUS_DEFAULTS chain, taking precedence over any other rules
   loop: "{{ network.always_blocked_networks | default([]) }}"
   when: network.always_blocked_networks is defined
+
+# Activate LUDUS_DEFAULTS on INPUT only after the Ludus management rule (192.0.2.254)
+# is present in LUDUS_DEFAULTS so a non-multiplexed or reconnected SSH task cannot lock itself out.
+- name: Jump all traffic from INPUT to LUDUS_DEFAULTS
+  ansible.builtin.iptables:
+    chain: INPUT
+    jump: LUDUS_DEFAULTS
+    state: present
+    action: insert
+    rule_num: 1
+    comment: "Default: Apply Ludus default routing rules"
+    numeric: true
 
 # The very last step of firewall setup - run any user defined iptables commands
 # Trust that the user knows what they are doing and that they have set up their rules correctly!
