@@ -205,7 +205,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       sshpass \
       tini \
       unzip \
-      util-linux && \
+      util-linux \
+      xorriso && \
     rm -rf /var/lib/apt/lists/* && \
     find /usr/lib/python* -name EXTERNALLY-MANAGED -type f -delete && \
     python3 -m pip install --no-cache-dir --disable-pip-version-check --ignore-installed \
