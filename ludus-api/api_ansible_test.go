@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/pocketbase/pocketbase/core"
@@ -146,4 +147,63 @@ func TestActionCollectionFromInternetArchiveQuery(t *testing.T) {
 	if info.Namespace != "ludus_ci" || info.Name != "http_archive" || info.Version != "1.0.0" {
 		t.Fatalf("unexpected installed collection: %+v", info)
 	}
+}
+
+func lastEnvValue(env []string, key string) (string, bool) {
+	prefix := key + "="
+	val := ""
+	found := false
+	for _, entry := range env {
+		if strings.HasPrefix(entry, prefix) {
+			val = strings.TrimPrefix(entry, prefix)
+			found = true
+		}
+	}
+	return val, found
+}
+
+func TestGalaxyInstallCmdScopePinning(t *testing.T) {
+	// Simulate Containerfile.ludus ambient ENV pointing at global directories.
+	t.Setenv("ANSIBLE_ROLES_PATH", "/opt/ludus/resources/global-roles")
+	t.Setenv("ANSIBLE_COLLECTIONS_PATH", "/opt/ludus/resources/global-collections")
+
+	userRoles := "/opt/ludus/users/jd/.ansible/roles"
+	userCollections := "/opt/ludus/users/jd/.ansible/collections"
+	userHome := "/opt/ludus/users/jd/.ansible"
+
+	t.Run("user role remove pins --roles-path and ANSIBLE_ROLES_PATH", func(t *testing.T) {
+		cmd := galaxyInstallCmd(galaxyRole, []string{"remove"}, []string{"ludus-lab.kerberoast_lab_attacker"}, false, userRoles, userHome)
+		args := strings.Join(cmd.Args, " ")
+		if !strings.Contains(args, "--roles-path "+userRoles) {
+			t.Fatalf("expected --roles-path %s in args, got %q", userRoles, args)
+		}
+		if got, ok := lastEnvValue(cmd.Env, "ANSIBLE_ROLES_PATH"); !ok || got != userRoles {
+			t.Fatalf("ANSIBLE_ROLES_PATH = %q (ok=%v), want %q", got, ok, userRoles)
+		}
+		if got, ok := lastEnvValue(cmd.Env, "ANSIBLE_HOME"); !ok || got != userHome {
+			t.Fatalf("ANSIBLE_HOME = %q (ok=%v), want %q", got, ok, userHome)
+		}
+	})
+
+	t.Run("user collection install pins --collections-path and ANSIBLE_COLLECTIONS_PATH", func(t *testing.T) {
+		cmd := galaxyInstallCmd(galaxyCollection, []string{"collection", "install"}, []string{"community.windows"}, true, userCollections, userHome)
+		args := strings.Join(cmd.Args, " ")
+		if !strings.Contains(args, "--collections-path "+userCollections) {
+			t.Fatalf("expected --collections-path %s in args, got %q", userCollections, args)
+		}
+		if got, ok := lastEnvValue(cmd.Env, "ANSIBLE_COLLECTIONS_PATH"); !ok || got != userCollections {
+			t.Fatalf("ANSIBLE_COLLECTIONS_PATH = %q (ok=%v), want %q", got, ok, userCollections)
+		}
+	})
+
+	t.Run("empty scopePath leaves ambient env intact", func(t *testing.T) {
+		cmd := galaxyInstallCmd(galaxyRole, []string{"install"}, []string{"geerlingguy.docker"}, false, "", userHome)
+		args := strings.Join(cmd.Args, " ")
+		if strings.Contains(args, "--roles-path") {
+			t.Fatalf("did not expect --roles-path in args, got %q", args)
+		}
+		if got, _ := lastEnvValue(cmd.Env, "ANSIBLE_ROLES_PATH"); got != "/opt/ludus/resources/global-roles" {
+			t.Fatalf("ANSIBLE_ROLES_PATH = %q, want inherited ambient value", got)
+		}
+	})
 }

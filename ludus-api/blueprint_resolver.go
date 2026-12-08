@@ -240,6 +240,8 @@ func installRolesForBlueprint(e *core.RequestEvent, app core.App, walked WalkedB
 		collectionsPath := ""
 		if opts.Global {
 			collectionsPath = globalCollectionsPath()
+		} else if opts.ProxmoxUser != "" {
+			collectionsPath = userCollectionsPath(opts.ProxmoxUser)
 		}
 		colResults, err := InstallCollectionsFromRequirementsWithHome(galaxyRequirements, collectionsPath, opts.AnsibleHome, opts.ForceRoles)
 		if err != nil && len(colResults) == 0 {

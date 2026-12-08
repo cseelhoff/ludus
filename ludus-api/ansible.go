@@ -965,12 +965,15 @@ func (a galaxyArtifact) pathFlag() string {
 // {"collection","install"}, or {action} for the legacy role install/remove
 // form); target is what's being installed (an FQCN/URL, or {"-r", file}).
 //
-// When scopePath is non-empty the install is global: it is written there via the
-// artifact's path flag, and for collections scopePath is also exported as
-// ANSIBLE_COLLECTIONS_PATH so ansible-galaxy treats the global directory as a
-// configured search path instead of warning that it sits outside the search path
-// (roles emit no such warning, so they never need it). ansibleHome, when set,
-// pins ANSIBLE_HOME to keep galaxy off the systemd-protected /home default.
+// When scopePath is non-empty, ansible-galaxy is pinned to that directory via
+// the artifact's path flag and the matching ANSIBLE_ROLES_PATH /
+// ANSIBLE_COLLECTIONS_PATH env var. Exporting the env var overrides any ambient
+// container-level ANSIBLE_*_PATH or /etc/ansible/ansible.cfg default (which
+// otherwise points at the global directories and would cause user-scoped
+// installs/removals to target global scope), and keeps collection installs from
+// warning that the destination sits outside the configured search path.
+// ansibleHome, when set, pins ANSIBLE_HOME to keep galaxy off the
+// systemd-protected /home default.
 //
 // Callers set cmd.Dir themselves where the working directory matters (tar / -r installs).
 func galaxyInstallCmd(artifact galaxyArtifact, base, target []string, force bool, scopePath, ansibleHome string) *exec.Cmd {
@@ -988,8 +991,12 @@ func galaxyInstallCmd(artifact galaxyArtifact, base, target []string, force bool
 	if ansibleHome != "" {
 		cmd.Env = append(cmd.Env, "ANSIBLE_HOME="+ansibleHome)
 	}
-	if scopePath != "" && artifact == galaxyCollection {
-		cmd.Env = append(cmd.Env, "ANSIBLE_COLLECTIONS_PATH="+scopePath)
+	if scopePath != "" {
+		if artifact == galaxyCollection {
+			cmd.Env = append(cmd.Env, "ANSIBLE_COLLECTIONS_PATH="+scopePath)
+		} else {
+			cmd.Env = append(cmd.Env, "ANSIBLE_ROLES_PATH="+scopePath)
+		}
 	}
 	return cmd
 }

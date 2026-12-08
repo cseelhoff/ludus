@@ -136,7 +136,7 @@ func ActionRoleFromInternet(e *core.RequestEvent) error {
 	// Make sure the role string is escaped
 	roleString = shellescape.Quote(roleString)
 
-	scopePath := ""
+	scopePath := userRolesPath(user.ProxmoxUsername())
 	if roleBody.Global {
 		scopePath = globalRolesPath()
 	}
@@ -262,7 +262,7 @@ func InstallRoleFromTar(e *core.RequestEvent) error {
 	os.Rename(roleTarPath, newPath)
 	defer os.Remove(newPath)
 
-	scopePath := ""
+	scopePath := userRolesPath(user.ProxmoxUsername())
 	if global {
 		scopePath = globalRolesPath()
 	}
@@ -418,7 +418,7 @@ func ActionCollectionFromInternet(e *core.RequestEvent) error {
 	// exec.Command receives literal arguments; shell quotes would become part of the URL.
 	collectionString := buildCollectionInstallArg(collectionBody.Collection, collectionBody.Version)
 
-	scopePath := ""
+	scopePath := userCollectionsPath(user.ProxmoxUsername())
 	if collectionBody.Global {
 		scopePath = globalCollectionsPath()
 	}
@@ -513,7 +513,7 @@ func InstallSubscriptionRoles(e *core.RequestEvent) error {
 		defer os.Remove(fmt.Sprintf("%s/%s", tempDir, escapedRoleName))
 
 		// Install the role using ansible-galaxy (globally or per-user based on request)
-		scopePath := ""
+		scopePath := userRolesPath(user.ProxmoxUsername())
 		if requestBody.Global {
 			scopePath = globalRolesPath()
 		}
